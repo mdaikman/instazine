@@ -17,6 +17,7 @@
 #include "freertos/task.h"
 #include "printer_encoding.h"
 #include "settings.h"
+#include "stack_monitor.h"
 #include "usb/usb_host.h"
 
 namespace
@@ -442,6 +443,8 @@ void process_printer_job(printer_state_t &state, printer_job_t &job)
 void usb_host_daemon_task(void *argument)
 {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    StackMonitor stack;
+    stack.sample("started");
     while (true)
     {
         uint32_t event_flags = 0;
@@ -451,6 +454,7 @@ void usb_host_daemon_task(void *argument)
         {
             ESP_LOGE(TAG, "USB host event error: %s", esp_err_to_name(result));
         }
+        stack.sample("after host event");
     }
 }
 
@@ -460,6 +464,8 @@ void usb_printer_task(void *argument)
     printer_state_t &state = printer_state;
     ESP_LOGI(TAG, "Waiting for Bttl %04X:%04X",
              PRINTER_USB_VENDOR_ID, PRINTER_USB_PRODUCT_ID);
+    StackMonitor stack;
+    stack.sample("started");
 
     while (true)
     {
@@ -474,16 +480,19 @@ void usb_printer_task(void *argument)
         if (state.close_pending)
         {
             close_device(state);
+            stack.sample("after disconnect");
         }
         if (state.open_pending)
         {
             open_device(state);
+            stack.sample("after connection");
         }
 
         printer_job_t *job = nullptr;
         if (xQueueReceive(print_queue, &job, 0) == pdTRUE && job != nullptr)
         {
             process_printer_job(state, *job);
+            stack.sample("after printer job");
         }
     }
 }

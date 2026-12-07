@@ -33,6 +33,7 @@
 #include "nvs_flash.h"
 #include "printer_encoding.h"
 #include "settings.h"
+#include "stack_monitor.h"
 #include "usb_printer.h"
 
 using ContentItem = std::variant<banner, divider, textline, article>;
@@ -66,6 +67,42 @@ static constexpr size_t MAX_HTTP_RESPONSE_SIZE = 1024 * 1024;
 static constexpr int HTTP_TIMEOUT_MS = 30000;
 
 static bool post_ping_message(const char *message);
+
+static void log_heap_fragmentation(const char *checkpoint)
+{
+    constexpr struct
+    {
+        const char *name;
+        uint32_t capabilities;
+    } heaps[] = {
+        {"internal", MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT},
+        {"PSRAM", MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT},
+    };
+
+    for (const auto &heap : heaps)
+    {
+        multi_heap_info_t info = {};
+        heap_caps_get_info(&info, heap.capabilities);
+
+        if (info.total_free_bytes == 0)
+        {
+            ESP_LOGI("heap", "%s (%s): free 0 bytes, largest 0 bytes, "
+                     "fragmentation unavailable",
+                     heap.name, checkpoint);
+            continue;
+        }
+
+        // Matching regions may be disjoint even when every region is empty.
+        const size_t outside_largest =
+            info.total_free_bytes - info.largest_free_block;
+        const unsigned fragments_percent = static_cast<unsigned>(
+            (uint64_t{100} * outside_largest) / info.total_free_bytes);
+        ESP_LOGI("heap", "%s (%s): free %zu bytes, largest %zu bytes, "
+                 "%u%% free outside largest block",
+                 heap.name, checkpoint, info.total_free_bytes,
+                 info.largest_free_block, fragments_percent);
+    }
+}
 
 static void report_error(const char *format, ...)
 {
@@ -1514,6 +1551,8 @@ static void fetch_content()
 
 static void button_task(void *argument)
 {
+    StackMonitor stack;
+    stack.sample("started");
     while (true)
     {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -1558,6 +1597,7 @@ static void button_task(void *argument)
             ESP_ERROR_CHECK(ledc_update_duty(LEDC_LOW_SPEED_MODE,
                                              LEDC_CHANNEL_0));
 
+            log_heap_fragmentation("before print attempt");
             try
             {
                 fetch_content();
@@ -1566,6 +1606,8 @@ static void button_task(void *argument)
             {
                 report_memory_error("Not enough memory to prepare or print content");
             }
+            stack.sample("after print attempt");
+            log_heap_fragmentation("after print attempt");
             vTaskDelay(pdMS_TO_TICKS(REFRESH_SECONDS * 1000));
 
             // Ignore any button edges that occurred while fetching or waiting.
@@ -1577,6 +1619,7 @@ static void button_task(void *argument)
 
 static void image_preload_task(void *argument)
 {
+    log_heap_fragmentation("before preload");
     bool cache_ready = false;
     try
     {
@@ -1591,6 +1634,7 @@ static void image_preload_task(void *argument)
                 cache_ready ? "enabled; picture cache is ready"
                             : "held off; picture cache is incomplete");
     std::fflush(stdout);
+    log_heap_fragmentation("after preload");
 
     if (content_request_task_handle == nullptr)
     {
@@ -1602,11 +1646,15 @@ static void image_preload_task(void *argument)
     }
 
     image_preload_task_handle = nullptr;
+    StackMonitor stack;
+    stack.sample("after preload");
     vTaskDelete(nullptr);
 }
 
 static void arcade_led_task(void *argument)
 {
+    StackMonitor stack;
+    stack.sample("started");
     int brightness = 0;
     int direction = 1;
     bool was_cycling = true;
@@ -1637,6 +1685,7 @@ static void arcade_led_task(void *argument)
         {
             brightness = 255;
             direction = -1;
+            stack.sample("after LED ramp");
         }
         else if (brightness <= 0)
         {
@@ -1651,6 +1700,7 @@ static void arcade_led_task(void *argument)
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data)
 {
+    static StackMonitor stack;
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START)
     {
         ESP_ERROR_CHECK(esp_wifi_connect());
@@ -1730,6 +1780,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
             }
         }
     }
+    stack.sample("after Wi-Fi or IP event");
 }
 
 extern "C" void app_main()
@@ -1829,7 +1880,10 @@ extern "C" void app_main()
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    log_heap_fragmentation("before Wi-Fi start");
     ESP_ERROR_CHECK(esp_wifi_start());
 
     ESP_LOGI(TAG, "%s is connecting to %s", DEVICE_HOSTNAME, WIFI_SSID);
+    StackMonitor stack;
+    stack.sample("after startup");
 }
