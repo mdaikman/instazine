@@ -68,6 +68,16 @@ static constexpr int HTTP_TIMEOUT_MS = 30000;
 
 static bool post_ping_message(const char *message);
 
+static constexpr uint32_t INTERNAL_HEAP_CAPS =
+    MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+
+static double heap_outside_largest_percent(const multi_heap_info_t &info)
+{
+    // Matching regions may be disjoint even when every region is empty.
+    return 100.0 * (info.total_free_bytes - info.largest_free_block) /
+           info.total_free_bytes;
+}
+
 static void log_heap_fragmentation(const char *checkpoint)
 {
     constexpr struct
@@ -75,7 +85,7 @@ static void log_heap_fragmentation(const char *checkpoint)
         const char *name;
         uint32_t capabilities;
     } heaps[] = {
-        {"internal", MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT},
+        {"internal", INTERNAL_HEAP_CAPS},
         {"PSRAM", MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT},
     };
 
@@ -92,11 +102,8 @@ static void log_heap_fragmentation(const char *checkpoint)
             continue;
         }
 
-        // Matching regions may be disjoint even when every region is empty.
-        const size_t outside_largest =
-            info.total_free_bytes - info.largest_free_block;
         const unsigned fragments_percent = static_cast<unsigned>(
-            (uint64_t{100} * outside_largest) / info.total_free_bytes);
+            heap_outside_largest_percent(info));
         ESP_LOGI("heap", "%s (%s): free %zu bytes, largest %zu bytes, "
                  "%u%% free outside largest block",
                  heap.name, checkpoint, info.total_free_bytes,
@@ -610,7 +617,7 @@ static bool post_printer_status(
     std::optional<uint8_t> port_status,
     std::initializer_list<const char *> firmware_errors = {})
 {
-    char message[256] = "Printer status: unavailable";
+    char message[320] = "Printer status: unavailable";
     if (port_status.has_value())
     {
         const uint8_t status = *port_status;
@@ -655,7 +662,22 @@ static bool post_printer_status(
         ? std::snprintf(message + used, remaining, "\nWiFi signal: %d dBm - %s",
                         rssi, signal_description)
         : std::snprintf(message + used, remaining, "\nWiFi signal: unavailable");
-    return length > 0 && static_cast<size_t>(length) < remaining &&
+    if (length < 0 || static_cast<size_t>(length) >= remaining)
+        return false;
+    used += static_cast<size_t>(length);
+
+    multi_heap_info_t heap = {};
+    heap_caps_get_info(&heap, INTERNAL_HEAP_CAPS);
+    const size_t heap_remaining = sizeof(message) - used;
+    const int heap_length = heap.total_free_bytes != 0
+        ? std::snprintf(message + used, heap_remaining,
+                        "\nheap: free %.1fkb, largest %.1fkb, outside %.1f%%",
+                        heap.total_free_bytes / 1000.0,
+                        heap.largest_free_block / 1000.0,
+                        heap_outside_largest_percent(heap))
+        : std::snprintf(message + used, heap_remaining,
+                        "\nheap: free 0.0kb, largest 0.0kb, outside unavailable");
+    return heap_length > 0 && static_cast<size_t>(heap_length) < heap_remaining &&
            post_ping_message(message);
 }
 
