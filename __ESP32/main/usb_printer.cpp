@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <string>
 
 #include "esp_err.h"
@@ -22,6 +23,7 @@ namespace
 {
 constexpr std::size_t MAX_TRANSFER_BYTES = 4096;
 constexpr int USB_EVENT_QUEUE_DEPTH = 8;
+constexpr std::size_t PORT_STATUS_TRANSFER_BYTES = sizeof(usb_setup_packet_t) + 1;
 
 const char *TAG = "usb_printer";
 
@@ -37,7 +39,6 @@ struct printer_job_t
     const uint8_t *data;
     std::size_t length;
     uint8_t *port_status;
-    SemaphoreHandle_t completion;
     esp_err_t result;
 };
 
@@ -51,6 +52,8 @@ struct transfer_result_t
 struct printer_state_t
 {
     usb_host_client_handle_t client = nullptr;
+    usb_transfer_t *bulk_transfer = nullptr;
+    usb_transfer_t *status_transfer = nullptr;
     usb_device_handle_t device = nullptr;
     uint8_t pending_address = 0;
     uint8_t interface_number = 0;
@@ -61,8 +64,10 @@ struct printer_state_t
     bool close_pending = false;
 };
 
+printer_state_t printer_state;
 QueueHandle_t print_queue;
 SemaphoreHandle_t write_mutex;
+SemaphoreHandle_t job_completion;
 std::atomic<bool> printer_ready{false};
 
 esp_err_t send_chunk(printer_state_t &state, const uint8_t *data,
@@ -255,17 +260,24 @@ void open_device(printer_state_t &state)
 
     printer_ready.store(true);
 
-    std::string connection_receipt("\x1b\x40", 2);
-    connection_receipt.append("\x1b\x74", 2); // ESC t: character table
-    connection_receipt.push_back(static_cast<char>(PRINTER_CODE_PAGE));
-    connection_receipt += printer_encode_windows_1252(OK_PHRASE);
-    connection_receipt += "\r\n\n\n\n";
-    connection_receipt.append("\x1d\x56\x00", 3); // GS V 0: full cut
+    try
+    {
+        std::string connection_receipt("\x1b\x40", 2);
+        connection_receipt.append("\x1b\x74", 2); // ESC t: character table
+        connection_receipt.push_back(static_cast<char>(PRINTER_CODE_PAGE));
+        connection_receipt += printer_encode_windows_1252(OK_PHRASE);
+        connection_receipt += "\r\n\n\n\n";
+        connection_receipt.append("\x1d\x56\x00", 3); // GS V 0: full cut
 
-    result = send_chunk(
-        state,
-        reinterpret_cast<const uint8_t *>(connection_receipt.data()),
-        connection_receipt.size());
+        result = send_chunk(
+            state,
+            reinterpret_cast<const uint8_t *>(connection_receipt.data()),
+            connection_receipt.size());
+    }
+    catch (const std::bad_alloc &)
+    {
+        result = ESP_ERR_NO_MEM;
+    }
     if (result != ESP_OK)
     {
         ESP_LOGE(TAG, "Unable to print Bttl connection receipt: %s",
@@ -307,11 +319,10 @@ void close_device(printer_state_t &state)
 esp_err_t send_chunk(printer_state_t &state, const uint8_t *data,
                      std::size_t length)
 {
-    usb_transfer_t *transfer = nullptr;
-    esp_err_t result = usb_host_transfer_alloc(length, 0, &transfer);
-    if (result != ESP_OK)
+    usb_transfer_t *transfer = state.bulk_transfer;
+    if (length > transfer->data_buffer_size)
     {
-        return result;
+        return ESP_ERR_INVALID_SIZE;
     }
 
     std::memcpy(transfer->data_buffer, data, length);
@@ -322,10 +333,13 @@ esp_err_t send_chunk(printer_state_t &state, const uint8_t *data,
     transfer->callback = transfer_complete;
     transfer->context = &transfer_result;
 
-    result = usb_host_transfer_submit(transfer);
+    esp_err_t result = usb_host_transfer_submit(transfer);
     while (result == ESP_OK && !transfer_result.completed)
     {
-        result = usb_host_client_handle_events(state.client, portMAX_DELAY);
+        const esp_err_t events =
+            usb_host_client_handle_events(state.client, portMAX_DELAY);
+        if (events != ESP_ERR_TIMEOUT)
+            ESP_ERROR_CHECK(events);
     }
 
     if (result == ESP_OK &&
@@ -344,19 +358,13 @@ esp_err_t send_chunk(printer_state_t &state, const uint8_t *data,
         result = ESP_FAIL;
     }
 
-    usb_host_transfer_free(transfer);
     return result;
 }
 
 esp_err_t get_port_status(printer_state_t &state, uint8_t &status)
 {
-    constexpr std::size_t transfer_size = sizeof(usb_setup_packet_t) + 1;
-    usb_transfer_t *transfer = nullptr;
-    esp_err_t result = usb_host_transfer_alloc(transfer_size, 0, &transfer);
-    if (result != ESP_OK)
-    {
-        return result;
-    }
+    constexpr std::size_t transfer_size = PORT_STATUS_TRANSFER_BYTES;
+    usb_transfer_t *transfer = state.status_transfer;
 
     auto *setup =
         reinterpret_cast<usb_setup_packet_t *>(transfer->data_buffer);
@@ -373,10 +381,13 @@ esp_err_t get_port_status(printer_state_t &state, uint8_t &status)
     transfer->callback = transfer_complete;
     transfer->context = &transfer_result;
 
-    result = usb_host_transfer_submit_control(state.client, transfer);
+    esp_err_t result = usb_host_transfer_submit_control(state.client, transfer);
     while (result == ESP_OK && !transfer_result.completed)
     {
-        result = usb_host_client_handle_events(state.client, portMAX_DELAY);
+        const esp_err_t events =
+            usb_host_client_handle_events(state.client, portMAX_DELAY);
+        if (events != ESP_ERR_TIMEOUT)
+            ESP_ERROR_CHECK(events);
     }
 
     if (result == ESP_OK &&
@@ -390,7 +401,6 @@ esp_err_t get_port_status(printer_state_t &state, uint8_t &status)
         status = transfer->data_buffer[sizeof(usb_setup_packet_t)];
     }
 
-    usb_host_transfer_free(transfer);
     return result;
 }
 
@@ -399,7 +409,7 @@ void process_printer_job(printer_state_t &state, printer_job_t &job)
     if (!printer_ready.load() || state.device == nullptr)
     {
         job.result = ESP_ERR_INVALID_STATE;
-        xSemaphoreGive(job.completion);
+        xSemaphoreGive(job_completion);
         return;
     }
 
@@ -408,7 +418,7 @@ void process_printer_job(printer_state_t &state, printer_job_t &job)
         job.result = job.port_status != nullptr
                          ? get_port_status(state, *job.port_status)
                          : ESP_ERR_INVALID_ARG;
-        xSemaphoreGive(job.completion);
+        xSemaphoreGive(job_completion);
         return;
     }
 
@@ -426,11 +436,12 @@ void process_printer_job(printer_state_t &state, printer_job_t &job)
         offset += chunk_length;
     }
 
-    xSemaphoreGive(job.completion);
+    xSemaphoreGive(job_completion);
 }
 
 void usb_host_daemon_task(void *argument)
 {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     while (true)
     {
         uint32_t event_flags = 0;
@@ -445,14 +456,8 @@ void usb_host_daemon_task(void *argument)
 
 void usb_printer_task(void *argument)
 {
-    printer_state_t state;
-    usb_host_client_config_t client_config = {};
-    client_config.is_synchronous = false;
-    client_config.max_num_event_msg = USB_EVENT_QUEUE_DEPTH;
-    client_config.async.client_event_callback = client_event_callback;
-    client_config.async.callback_arg = &state;
-
-    ESP_ERROR_CHECK(usb_host_client_register(&client_config, &state.client));
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    printer_state_t &state = printer_state;
     ESP_LOGI(TAG, "Waiting for Bttl %04X:%04X",
              PRINTER_USB_VENDOR_ID, PRINTER_USB_PRODUCT_ID);
 
@@ -486,16 +491,69 @@ void usb_printer_task(void *argument)
 
 bool usb_printer_init()
 {
+    TaskHandle_t daemon = nullptr;
+    TaskHandle_t worker = nullptr;
+    bool host_installed = false;
+    const auto cleanup = [&]()
+    {
+        // Neither task can access the host until startup is complete.
+        if (worker != nullptr)
+            vTaskDelete(worker);
+        if (daemon != nullptr)
+            vTaskDelete(daemon);
+        if (printer_state.client != nullptr)
+        {
+            ESP_ERROR_CHECK(usb_host_client_deregister(printer_state.client));
+            printer_state.client = nullptr;
+            // Deregistering the last client emits a library event.
+            uint32_t flags = 0;
+            usb_host_lib_handle_events(0, &flags);
+        }
+        if (host_installed)
+            ESP_ERROR_CHECK(usb_host_uninstall());
+
+        usb_host_transfer_free(printer_state.bulk_transfer);
+        usb_host_transfer_free(printer_state.status_transfer);
+        printer_state.bulk_transfer = nullptr;
+        printer_state.status_transfer = nullptr;
+        if (print_queue != nullptr)
+            vQueueDelete(print_queue);
+        if (write_mutex != nullptr)
+            vSemaphoreDelete(write_mutex);
+        if (job_completion != nullptr)
+            vSemaphoreDelete(job_completion);
+        print_queue = nullptr;
+        write_mutex = nullptr;
+        job_completion = nullptr;
+    };
+
     print_queue = xQueueCreate(4, sizeof(printer_job_t *));
     write_mutex = xSemaphoreCreateMutex();
-    if (print_queue == nullptr || write_mutex == nullptr)
+    job_completion = xSemaphoreCreateBinary();
+    if (print_queue == nullptr || write_mutex == nullptr ||
+        job_completion == nullptr ||
+        usb_host_transfer_alloc(MAX_TRANSFER_BYTES, 0,
+                                &printer_state.bulk_transfer) != ESP_OK ||
+        usb_host_transfer_alloc(PORT_STATUS_TRANSFER_BYTES, 0,
+                                &printer_state.status_transfer) != ESP_OK)
     {
-        ESP_LOGE(TAG, "Unable to allocate USB printer synchronization");
+        ESP_LOGE(TAG, "Unable to allocate USB printer resources");
+        cleanup();
+        return false;
+    }
+
+    if (xTaskCreate(usb_host_daemon_task, "usb_host", 4096, nullptr, 5,
+                    &daemon) != pdPASS ||
+        xTaskCreate(usb_printer_task, "usb_printer", 6144, nullptr, 5,
+                    &worker) != pdPASS)
+    {
+        ESP_LOGE(TAG, "Unable to create USB printer tasks");
+        cleanup();
         return false;
     }
 
     usb_host_config_t host_config = {};
-    host_config.skip_phy_setup = false;
+    host_config.root_port_unpowered = true;
     host_config.intr_flags = ESP_INTR_FLAG_LOWMED;
     host_config.peripheral_map = BIT0;
 
@@ -504,17 +562,29 @@ bool usb_printer_init()
     {
         ESP_LOGE(TAG, "Unable to install USB host: %s",
                  esp_err_to_name(result));
+        cleanup();
+        return false;
+    }
+    host_installed = true;
+
+    usb_host_client_config_t client_config = {};
+    client_config.is_synchronous = false;
+    client_config.max_num_event_msg = USB_EVENT_QUEUE_DEPTH;
+    client_config.async.client_event_callback = client_event_callback;
+    client_config.async.callback_arg = &printer_state;
+    result = usb_host_client_register(&client_config, &printer_state.client);
+    if (result == ESP_OK)
+        result = usb_host_lib_set_root_port_power(true);
+    if (result != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Unable to start USB printer host: %s",
+                 esp_err_to_name(result));
+        cleanup();
         return false;
     }
 
-    if (xTaskCreate(usb_host_daemon_task, "usb_host", 4096, nullptr, 5,
-                    nullptr) != pdPASS ||
-        xTaskCreate(usb_printer_task, "usb_printer", 6144, nullptr, 5,
-                    nullptr) != pdPASS)
-    {
-        ESP_LOGE(TAG, "Unable to create USB printer tasks");
-        return false;
-    }
+    xTaskNotifyGive(daemon);
+    xTaskNotifyGive(worker);
 
     return true;
 }
@@ -538,19 +608,11 @@ bool usb_printer_write(const char *data, std::size_t length)
     }
 
     xSemaphoreTake(write_mutex, portMAX_DELAY);
-    SemaphoreHandle_t completion = xSemaphoreCreateBinary();
-    if (completion == nullptr)
-    {
-        xSemaphoreGive(write_mutex);
-        return false;
-    }
-
     printer_job_t job = {
         .type = printer_job_type_t::write,
         .data = reinterpret_cast<const uint8_t *>(data),
         .length = length,
         .port_status = nullptr,
-        .completion = completion,
         .result = ESP_FAIL,
     };
     printer_job_t *job_pointer = &job;
@@ -559,11 +621,10 @@ bool usb_printer_write(const char *data, std::size_t length)
                    pdTRUE;
     if (success)
     {
-        xSemaphoreTake(completion, portMAX_DELAY);
+        xSemaphoreTake(job_completion, portMAX_DELAY);
         success = job.result == ESP_OK;
     }
 
-    vSemaphoreDelete(completion);
     xSemaphoreGive(write_mutex);
     return success;
 }
@@ -577,19 +638,11 @@ bool usb_printer_get_port_status(uint8_t &status)
     }
 
     xSemaphoreTake(write_mutex, portMAX_DELAY);
-    SemaphoreHandle_t completion = xSemaphoreCreateBinary();
-    if (completion == nullptr)
-    {
-        xSemaphoreGive(write_mutex);
-        return false;
-    }
-
     printer_job_t job = {
         .type = printer_job_type_t::get_port_status,
         .data = nullptr,
         .length = 0,
         .port_status = &status,
-        .completion = completion,
         .result = ESP_FAIL,
     };
     printer_job_t *job_pointer = &job;
@@ -597,11 +650,10 @@ bool usb_printer_get_port_status(uint8_t &status)
                    pdTRUE;
     if (success)
     {
-        xSemaphoreTake(completion, portMAX_DELAY);
+        xSemaphoreTake(job_completion, portMAX_DELAY);
         success = job.result == ESP_OK;
     }
 
-    vSemaphoreDelete(completion);
     xSemaphoreGive(write_mutex);
     return success;
 }

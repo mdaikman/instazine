@@ -1,8 +1,13 @@
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
+#include <memory>
+#include <new>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -31,8 +36,6 @@
 #include "usb_printer.h"
 
 using ContentItem = std::variant<banner, divider, textline, article>;
-
-std::vector<ContentItem> Content;
 
 static const char *TAG = "wifi_client";
 static constexpr gpio_num_t ARCADE_BUTTON_PIN = GPIO_NUM_4;
@@ -121,6 +124,22 @@ struct http_response_t
 {
     char *data = nullptr;
     size_t length = 0;
+    size_t capacity = 0;
+    esp_err_t buffer_error = ESP_OK;
+
+    ~http_response_t() { std::free(data); }
+};
+
+struct free_buffer_t
+{
+    void operator()(void *buffer) const { std::free(buffer); }
+};
+
+struct picture_pixels_t
+{
+    std::unique_ptr<char, free_buffer_t> buffer;
+    const uint8_t *data = nullptr;
+    size_t size = 0;
 };
 
 struct cached_picture_t
@@ -128,11 +147,14 @@ struct cached_picture_t
     std::string url;
     size_t width = 0;
     size_t height = 0;
-    std::vector<uint8_t> pixels;
+    picture_pixels_t pixels;
 };
 
 static std::vector<cached_picture_t> picture_cache;
 static std::vector<std::string> picture_cache_targets;
+static constexpr size_t MAX_CACHED_PICTURE_BYTES = 512 * 1024;
+static size_t cached_picture_bytes = 0;
+static bool picture_cache_budget_reached = false;
 
 static bool get_string(const cJSON *object, const char *key,
                        std::string &destination)
@@ -147,7 +169,8 @@ static bool get_string(const cJSON *object, const char *key,
     return true;
 }
 
-static bool parse_content(const http_response_t &response)
+static bool parse_content(const http_response_t &response,
+                          std::vector<ContentItem> &parsed_content)
 {
     if (response.data == nullptr || response.length == 0)
     {
@@ -155,7 +178,8 @@ static bool parse_content(const http_response_t &response)
         return false;
     }
 
-    cJSON *root = cJSON_ParseWithLength(response.data, response.length);
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(
+        cJSON_ParseWithLength(response.data, response.length), cJSON_Delete);
     if (root == nullptr)
     {
         const char *error_position = cJSON_GetErrorPtr();
@@ -172,7 +196,7 @@ static bool parse_content(const http_response_t &response)
     }
 
     const cJSON *content =
-        cJSON_GetObjectItemCaseSensitive(root, "content");
+        cJSON_GetObjectItemCaseSensitive(root.get(), "content");
     const cJSON *items = content != nullptr
                              ? cJSON_GetObjectItemCaseSensitive(content,
                                                                 "items")
@@ -180,12 +204,10 @@ static bool parse_content(const http_response_t &response)
 
     if (!cJSON_IsObject(content) || !cJSON_IsArray(items))
     {
-        cJSON_Delete(root);
         report_error("JSON does not contain content.items");
         return false;
     }
 
-    std::vector<ContentItem> parsed_content;
     const cJSON *item;
     cJSON_ArrayForEach(item, items)
     {
@@ -196,7 +218,6 @@ static bool parse_content(const http_response_t &response)
 
         if (!cJSON_IsString(type) || type->valuestring == nullptr)
         {
-            cJSON_Delete(root);
             report_error("Content item has no valid content-type");
             return false;
         }
@@ -205,7 +226,6 @@ static bool parse_content(const http_response_t &response)
         {
             if (!cJSON_IsString(value) || value->valuestring == nullptr)
             {
-                cJSON_Delete(root);
                 report_error("Banner has no valid content-value");
                 return false;
             }
@@ -215,7 +235,6 @@ static bool parse_content(const http_response_t &response)
         {
             if (!cJSON_IsString(value) || value->valuestring == nullptr)
             {
-                cJSON_Delete(root);
                 report_error("Divider has no valid content-value");
                 return false;
             }
@@ -225,7 +244,6 @@ static bool parse_content(const http_response_t &response)
         {
             if (!cJSON_IsString(value) || value->valuestring == nullptr)
             {
-                cJSON_Delete(root);
                 report_error("Textline has no valid content-value");
                 return false;
             }
@@ -239,7 +257,6 @@ static bool parse_content(const http_response_t &response)
                 !get_string(value, "pic", article_value.pic) ||
                 !get_string(value, "text", article_value.text))
             {
-                cJSON_Delete(root);
                 report_error("Article has an invalid content-value");
                 return false;
             }
@@ -250,22 +267,19 @@ static bool parse_content(const http_response_t &response)
             char unknown_type[128];
             std::snprintf(unknown_type, sizeof(unknown_type),
                           "Unknown content-type: %.96s", type->valuestring);
-            cJSON_Delete(root);
             report_error("%s", unknown_type);
             return false;
         }
     }
 
-    Content = std::move(parsed_content);
-    cJSON_Delete(root);
     return true;
 }
 
-static void print_content()
+static void print_content(const std::vector<ContentItem> &content)
 {
     bool first_item = true;
 
-    for (const ContentItem &item : Content)
+    for (const ContentItem &item : content)
     {
         if (!first_item)
         {
@@ -456,25 +470,28 @@ static bool http_get(const std::string &url, http_response_t &response)
         return false;
     }
 
-    esp_http_client_set_header(client, "Authorization", authorization);
-
-    const esp_err_t result = esp_http_client_perform(client);
+    esp_err_t result = esp_http_client_set_header(client, "Authorization",
+                                                  authorization);
+    if (result == ESP_OK)
+        result = esp_http_client_perform(client);
     const int status = result == ESP_OK
                            ? esp_http_client_get_status_code(client)
                            : 0;
-    if (result != ESP_OK || status < 200 || status >= 300)
+    const esp_err_t request_error =
+        response.buffer_error != ESP_OK ? response.buffer_error : result;
+    if (request_error != ESP_OK || status < 200 || status >= 300)
     {
         std::printf(
             "HTTP GET failed: result=%s status=%d response_bytes=%u "
             "free_heap=%u largest_block=%u\n",
-            esp_err_to_name(result), status,
+            esp_err_to_name(request_error), status,
             static_cast<unsigned>(response.length),
             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_8BIT)),
             static_cast<unsigned>(
                 heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
     }
     esp_http_client_cleanup(client);
-    return result == ESP_OK && status >= 200 && status < 300;
+    return request_error == ESP_OK && status >= 200 && status < 300;
 }
 
 static bool post_ping_message(const char *message)
@@ -526,9 +543,12 @@ static bool post_ping_message(const char *message)
         return false;
     }
 
-    esp_http_client_set_header(client, "Content-Type", "application/json");
-    esp_http_client_set_header(client, "Authorization", authorization);
-    esp_err_t result = esp_http_client_open(client, body_length);
+    esp_err_t result =
+        esp_http_client_set_header(client, "Content-Type", "application/json");
+    if (result == ESP_OK)
+        result = esp_http_client_set_header(client, "Authorization", authorization);
+    if (result == ESP_OK)
+        result = esp_http_client_open(client, body_length);
     if (result == ESP_OK)
     {
         const int written =
@@ -549,14 +569,32 @@ static bool post_ping_message(const char *message)
     return result == ESP_OK && status_code >= 200 && status_code < 300;
 }
 
-static bool post_printer_status(uint8_t port_status)
+static bool post_printer_status(
+    std::optional<uint8_t> port_status,
+    std::initializer_list<const char *> firmware_errors = {})
 {
-    const char *paper_status =
-        (port_status & 0x20) != 0 ? "paper empty" : "paper present";
-    const char *selection_status =
-        (port_status & 0x10) != 0 ? "selected" : "not selected";
-    const char *error_status =
-        (port_status & 0x08) != 0 ? "no error" : "error";
+    char message[256] = "Printer status: unavailable";
+    if (port_status.has_value())
+    {
+        const uint8_t status = *port_status;
+        std::snprintf(message, sizeof(message), "0x%02X - %s, %s, %s",
+                      static_cast<unsigned>(status),
+                      (status & 0x20) ? "paper empty" : "paper present",
+                      (status & 0x10) ? "selected" : "not selected",
+                      (status & 0x08) ? "no error" : "error");
+    }
+
+    size_t used = std::strlen(message);
+    for (const char *error : firmware_errors)
+    {
+        const size_t remaining = sizeof(message) - used;
+        const int length =
+            std::snprintf(message + used, remaining, "\n%s", error);
+        if (length < 0 || static_cast<size_t>(length) >= remaining)
+            return false;
+        used += static_cast<size_t>(length);
+    }
+
     wifi_ap_record_t access_point = {};
     const bool have_signal = esp_wifi_sta_get_ap_info(&access_point) == ESP_OK;
     const int rssi = have_signal ? access_point.rssi : 0;
@@ -575,18 +613,27 @@ static bool post_printer_status(uint8_t port_status)
             signal_description = "very weak";
     }
 
-    char message[192];
+    const size_t remaining = sizeof(message) - used;
     const int length = have_signal
-        ? std::snprintf(message, sizeof(message),
-                        "0x%02X - %s, %s, %s\nWiFi signal: %d dBm - %s",
-                        port_status, paper_status, selection_status,
-                        error_status, rssi, signal_description)
-        : std::snprintf(message, sizeof(message),
-                        "0x%02X - %s, %s, %s\nWiFi signal: unavailable",
-                        port_status, paper_status, selection_status,
-                        error_status);
-    return length > 0 && length < static_cast<int>(sizeof(message)) &&
+        ? std::snprintf(message + used, remaining, "\nWiFi signal: %d dBm - %s",
+                        rssi, signal_description)
+        : std::snprintf(message + used, remaining, "\nWiFi signal: unavailable");
+    return length > 0 && static_cast<size_t>(length) < remaining &&
            post_ping_message(message);
+}
+
+static void report_memory_error(const char *error)
+{
+    report_error("%s", error);
+    if (!wifi_connected.load())
+        return;
+
+    uint8_t port_status = 0;
+    std::optional<uint8_t> status;
+    if (usb_printer_get_port_status(port_status))
+        status = port_status;
+    if (!post_printer_status(status, {error}))
+        std::printf("Error\nUnable to send printer status to ping API\n");
 }
 
 static const char *find_json_value(const char *json, const char *key)
@@ -744,7 +791,7 @@ static bool parse_picture_json_in_place(char *json, size_t json_size,
 }
 
 static bool retrieve_picture(const std::string &pic_url, size_t &width,
-                             size_t &height, std::vector<uint8_t> &pixels)
+                             size_t &height, picture_pixels_t &pixels)
 {
     const std::string request_url =
         BASE_DOMAIN ":" BASE_PORT PIC_API_ROUTE "?url=" +
@@ -767,7 +814,6 @@ static bool retrieve_picture(const std::string &pic_url, size_t &width,
                 ++response_start;
             if (std::strncmp(response_start, "null", 4) == 0)
             {
-                std::free(response.data);
                 return false;
             }
 
@@ -779,12 +825,16 @@ static bool retrieve_picture(const std::string &pic_url, size_t &width,
                 response.data, response.length, width, height, source,
                 source_size);
             if (decoded)
-                pixels.assign(source, source + source_size);
+            {
+                pixels.buffer.reset(response.data);
+                response.data = nullptr;
+                pixels.data = source;
+                pixels.size = source_size;
+                return true;
+            }
         }
         std::free(response.data);
-
-        if (decoded)
-            return true;
+        response.data = nullptr;
 
         std::printf(
             "Picture decode failed: response_bytes=%u width=%u height=%u "
@@ -819,7 +869,7 @@ static const cached_picture_t *find_cached_picture(const std::string &url)
 
 static bool cache_picture(const std::string &url)
 {
-    if (find_cached_picture(url) != nullptr)
+    if (picture_cache_budget_reached || find_cached_picture(url) != nullptr)
         return true;
 
     cached_picture_t picture;
@@ -828,10 +878,35 @@ static bool cache_picture(const std::string &url)
                           picture.pixels))
         return false;
 
+    const size_t size = picture.pixels.size;
+    if (size > MAX_CACHED_PICTURE_BYTES - cached_picture_bytes)
+    {
+        picture_cache_budget_reached = true;
+        std::printf("Picture cache byte budget reached; "
+                    "remaining pictures will be downloaded on demand\n");
+        return true;
+    }
+
+    // Keep only the pixels in the cache, without the HTTP buffer's spare capacity.
+    std::unique_ptr<char, free_buffer_t> compact(
+        static_cast<char *>(
+            heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+    if (!compact)
+    {
+        picture_cache_budget_reached = true;
+        std::printf("Unable to allocate %zu bytes of PSRAM for picture cache; "
+                    "remaining pictures will be downloaded on demand\n", size);
+        return true;
+    }
+    std::memcpy(compact.get(), picture.pixels.data, size);
+    picture.pixels.buffer = std::move(compact);
+    picture.pixels.data = reinterpret_cast<const uint8_t *>(picture.pixels.buffer.get());
+
     std::printf("Cached picture: %s (%ux%u)\n", picture.url.c_str(),
                 static_cast<unsigned>(picture.width),
                 static_cast<unsigned>(picture.height));
     picture_cache.emplace_back(std::move(picture));
+    cached_picture_bytes += size;
     return true;
 }
 
@@ -840,7 +915,7 @@ static bool picture_cache_is_complete()
     if (!picture_cache_manifest_loaded.load())
         return false;
 
-    if (picture_cache_targets.empty())
+    if (picture_cache_budget_reached || picture_cache_targets.empty())
         return true;
 
     for (const std::string &url : picture_cache_targets)
@@ -899,7 +974,7 @@ static bool print_pic_to_printer(const std::string &pic_url)
 
     size_t width = 0;
     size_t height = 0;
-    std::vector<uint8_t> downloaded_pixels;
+    picture_pixels_t downloaded_pixels;
     const cached_picture_t *cached = find_cached_picture(pic_url);
     if (cached != nullptr)
     {
@@ -913,10 +988,10 @@ static bool print_pic_to_printer(const std::string &pic_url)
                      pic_url.c_str());
         return false;
     }
-    const std::vector<uint8_t> &pixels =
+    const picture_pixels_t &pixels =
         cached != nullptr ? cached->pixels : downloaded_pixels;
-    const uint8_t *source = pixels.data();
-    const size_t source_size = pixels.size();
+    const uint8_t *source = pixels.data;
+    const size_t source_size = pixels.size;
     std::printf("Decoded picture: %ux%u pixels\n",
                 static_cast<unsigned>(width),
                 static_cast<unsigned>(height));
@@ -924,40 +999,6 @@ static bool print_pic_to_printer(const std::string &pic_url)
 
     static constexpr size_t destination_bytes_per_row =
         (PRINTER_PIXEL_WIDTH + 7) / 8;
-    const uint8_t *raster_data = source;
-    size_t raster_size = source_size;
-    uint8_t *centered = nullptr;
-    if (width < PRINTER_PIXEL_WIDTH)
-    {
-        const size_t centered_size = destination_bytes_per_row * height;
-        centered = static_cast<uint8_t *>(std::calloc(centered_size, 1));
-        if (centered == nullptr)
-        {
-            report_error("Not enough memory to center picture: %s",
-                         pic_url.c_str());
-            return false;
-        }
-        const size_t left_padding = (PRINTER_PIXEL_WIDTH - width) / 2;
-
-        for (size_t y = 0; y < height; ++y)
-        {
-            for (size_t x = 0; x < width; ++x)
-            {
-                const uint8_t source_mask = 0x80 >> (x & 7);
-                if ((source[y * source_bytes_per_row + x / 8] &
-                     source_mask) != 0)
-                {
-                    const size_t destination_x = left_padding + x;
-                    centered[y * destination_bytes_per_row +
-                             destination_x / 8] |=
-                        0x80 >> (destination_x & 7);
-                }
-            }
-        }
-        raster_data = centered;
-        raster_size = centered_size;
-    }
-
     const uint8_t raster_header[] = {
         0x1d, 0x76, 0x30, 0x00, // GS v 0, normal raster
         static_cast<uint8_t>(destination_bytes_per_row & 0xff),
@@ -965,13 +1006,43 @@ static bool print_pic_to_printer(const std::string &pic_url)
         static_cast<uint8_t>(height & 0xff),
         static_cast<uint8_t>((height >> 8) & 0xff),
     };
-    const bool print_succeeded =
-        printer_write(reinterpret_cast<const char *>(raster_header),
-                      sizeof(raster_header)) &&
-        printer_write(reinterpret_cast<const char *>(raster_data),
-                      raster_size) &&
-        printer_write("\r\n", 2);
-    std::free(centered);
+    bool print_succeeded = printer_write(
+        reinterpret_cast<const char *>(raster_header), sizeof(raster_header));
+    if (print_succeeded && width == PRINTER_PIXEL_WIDTH)
+    {
+        print_succeeded = printer_write(
+            reinterpret_cast<const char *>(source), source_size);
+    }
+    else if (print_succeeded)
+    {
+        constexpr size_t rows_per_batch = 8;
+        uint8_t centered[rows_per_batch * destination_bytes_per_row];
+        const size_t left_padding = (PRINTER_PIXEL_WIDTH - width) / 2;
+        for (size_t first_row = 0; first_row < height && print_succeeded;
+             first_row += rows_per_batch)
+        {
+            const size_t rows = std::min(rows_per_batch, height - first_row);
+            const size_t size = rows * destination_bytes_per_row;
+            std::memset(centered, 0, size);
+            for (size_t row = 0; row < rows; ++row)
+            {
+                const uint8_t *input =
+                    source + (first_row + row) * source_bytes_per_row;
+                uint8_t *output = centered + row * destination_bytes_per_row;
+                for (size_t x = 0; x < width; ++x)
+                {
+                    if ((input[x / 8] & (0x80 >> (x & 7))) != 0)
+                    {
+                        const size_t destination_x = left_padding + x;
+                        output[destination_x / 8] |= 0x80 >> (destination_x & 7);
+                    }
+                }
+            }
+            print_succeeded = printer_write(
+                reinterpret_cast<const char *>(centered), size);
+        }
+    }
+    print_succeeded = print_succeeded && printer_write("\r\n", 2);
     if (!print_succeeded)
     {
         report_error("Unable to send picture to printer: %s",
@@ -991,30 +1062,28 @@ static bool preload_configured_pictures()
     std::printf("Preloading configured banner and divider pictures\n");
     if (!http_get(asset_api_url, response) || response.data == nullptr)
     {
-        std::free(response.data);
         report_error("Unable to retrieve picture asset manifest");
         return false;
     }
 
-    cJSON *root = cJSON_ParseWithLength(response.data, response.length);
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(
+        cJSON_ParseWithLength(response.data, response.length), cJSON_Delete);
     const cJSON *images = root != nullptr
-                              ? cJSON_GetObjectItemCaseSensitive(root, "images")
+                              ? cJSON_GetObjectItemCaseSensitive(root.get(), "images")
                               : nullptr;
     if (!cJSON_IsArray(images))
     {
-        cJSON_Delete(root);
-        std::free(response.data);
         report_error("Picture asset manifest is invalid");
         return false;
     }
-    picture_cache_manifest_loaded.store(true);
 
     static constexpr size_t max_cached_pictures = 8;
     bool all_loaded = true;
+    std::vector<std::string> targets;
     const cJSON *image = nullptr;
     cJSON_ArrayForEach(image, images)
     {
-        if (picture_cache_targets.size() >= max_cached_pictures)
+        if (targets.size() >= max_cached_pictures)
         {
             all_loaded = false;
             break;
@@ -1027,7 +1096,7 @@ static bool preload_configured_pictures()
             continue;
 
         bool already_targeted = false;
-        for (const std::string &target : picture_cache_targets)
+        for (const std::string &target : targets)
         {
             if (target == url)
             {
@@ -1038,7 +1107,17 @@ static bool preload_configured_pictures()
         if (already_targeted)
             continue;
 
-        picture_cache_targets.push_back(url);
+        targets.push_back(url);
+    }
+
+    picture_cache_targets = std::move(targets);
+    picture_cache_manifest_loaded.store(true);
+    root.reset();
+    std::free(response.data);
+    response.data = nullptr;
+
+    for (const std::string &url : picture_cache_targets)
+    {
         if (!cache_picture(url))
         {
             all_loaded = false;
@@ -1046,8 +1125,6 @@ static bool preload_configured_pictures()
         }
     }
 
-    cJSON_Delete(root);
-    std::free(response.data);
     std::printf("Picture preload complete: %u cached\n",
                 static_cast<unsigned>(picture_cache.size()));
     return all_loaded && picture_cache_is_complete();
@@ -1131,7 +1208,7 @@ static void append_wrapped_printer_line(std::string &document,
     }
 }
 
-static void print_content_to_printer()
+static void print_content_to_printer(const std::vector<ContentItem> &content)
 {
     std::string document("\x1b\x40", 2);
     document.append("\x1b\x74", 2); // ESC t: select character table
@@ -1206,7 +1283,7 @@ static void print_content_to_printer()
         document.append("\x1b\x61\x00", 3); // ESC a 0: left align
     };
 
-    for (const ContentItem &item : Content)
+    for (const ContentItem &item : content)
     {
         if (print_failed)
             break;
@@ -1307,21 +1384,44 @@ static esp_err_t http_event_handler(esp_http_client_event_t *event)
 
     auto *response = static_cast<http_response_t *>(event->user_data);
 
+    // ESP-IDF can continue delivering body data after a callback error.
+    if (response->buffer_error != ESP_OK)
+    {
+        return response->buffer_error;
+    }
+
     if (response->length > MAX_HTTP_RESPONSE_SIZE ||
         event->data_len > MAX_HTTP_RESPONSE_SIZE - response->length)
     {
-        return ESP_ERR_INVALID_SIZE;
+        response->buffer_error = ESP_ERR_INVALID_SIZE;
+        return response->buffer_error;
     }
 
     const size_t new_length = response->length + event->data_len;
-    auto *new_data = static_cast<char *>(heap_caps_realloc(
-        response->data, new_length + 1, MALLOC_CAP_8BIT));
-    if (new_data == nullptr)
+    const size_t required = new_length + 1;
+    if (required > response->capacity)
     {
-        return ESP_ERR_NO_MEM;
-    }
+        size_t capacity = std::min(
+            MAX_HTTP_RESPONSE_SIZE + 1,
+            std::max(required, response->capacity + response->capacity / 2));
+        auto *new_data = static_cast<char *>(
+            heap_caps_realloc(response->data, capacity, MALLOC_CAP_8BIT));
+        if (new_data == nullptr && capacity != required)
+        {
+            // Preserve the ability to receive a body that just fits.
+            capacity = required;
+            new_data = static_cast<char *>(
+                heap_caps_realloc(response->data, capacity, MALLOC_CAP_8BIT));
+        }
+        if (new_data == nullptr)
+        {
+            response->buffer_error = ESP_ERR_NO_MEM;
+            return response->buffer_error;
+        }
 
-    response->data = new_data;
+        response->data = new_data;
+        response->capacity = capacity;
+    }
     std::memcpy(response->data + response->length, event->data,
                 event->data_len);
     response->length = new_length;
@@ -1355,14 +1455,27 @@ static void fetch_content()
         return;
     }
 
-    esp_http_client_set_header(client, "Authorization", authorization);
-
-    const esp_err_t result = esp_http_client_perform(client);
+    esp_err_t result = esp_http_client_set_header(client, "Authorization",
+                                                  authorization);
+    if (result == ESP_OK)
+        result = esp_http_client_perform(client);
     const int status_code = result == ESP_OK
                                 ? esp_http_client_get_status_code(client)
                                 : 0;
     esp_http_client_cleanup(client);
     client = nullptr;
+
+    if (response.buffer_error != ESP_OK)
+    {
+        std::free(response.data);
+        response.data = nullptr;
+        char error[96];
+        std::snprintf(error, sizeof(error),
+                      "Unable to buffer content API response: %s",
+                      esp_err_to_name(response.buffer_error));
+        report_memory_error(error);
+        return;
+    }
 
     if (result != ESP_OK || status_code < 200 || status_code >= 300)
     {
@@ -1380,21 +1493,23 @@ static void fetch_content()
             report_error("Content API returned HTTP status %d", status_code);
         }
     }
-    else if (parse_content(response))
+    else
     {
-        // Parsing copies all retained values into Content. Release the HTTP
+        std::vector<ContentItem> content;
+        if (!parse_content(response, content))
+            return;
+        // Parsing copies the values needed for this print. Release the HTTP
         // response before downloading and decoding pictures so internal RAM
         // can be reused for their JSON and raster buffers.
         std::free(response.data);
         response.data = nullptr;
         response.length = 0;
-        print_content();
+        print_content(content);
         std::fflush(stdout);
-        print_content_to_printer();
+        print_content_to_printer(content);
     }
 
     std::fflush(stdout);
-    std::free(response.data);
 }
 
 static void button_task(void *argument)
@@ -1443,7 +1558,14 @@ static void button_task(void *argument)
             ESP_ERROR_CHECK(ledc_update_duty(LEDC_LOW_SPEED_MODE,
                                              LEDC_CHANNEL_0));
 
-            fetch_content();
+            try
+            {
+                fetch_content();
+            }
+            catch (const std::bad_alloc &)
+            {
+                report_memory_error("Not enough memory to prepare or print content");
+            }
             vTaskDelay(pdMS_TO_TICKS(REFRESH_SECONDS * 1000));
 
             // Ignore any button edges that occurred while fetching or waiting.
@@ -1455,7 +1577,15 @@ static void button_task(void *argument)
 
 static void image_preload_task(void *argument)
 {
-    const bool cache_ready = preload_configured_pictures();
+    bool cache_ready = false;
+    try
+    {
+        cache_ready = preload_configured_pictures();
+    }
+    catch (const std::bad_alloc &)
+    {
+        report_memory_error("Not enough memory to preload pictures");
+    }
     picture_cache_ready.store(cache_ready);
     std::printf("Button LED %s\n",
                 cache_ready ? "enabled; picture cache is ready"
